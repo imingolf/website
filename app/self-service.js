@@ -372,6 +372,16 @@
     try{sessionStorage.setItem('iig-group-draft',JSON.stringify({...details,email}));}catch(_){}
     await sendCode();
   });};
+  // A background player refresh must not prevent returning to the same owned group.
+  async function waitForOwnedView(adapter,targetPin){
+    if(!adapter?.active||adapter.canSwitchView)return;
+    const samePlayer=()=>adapter===window.iigSecurePlayer&&adapter.active&&adapter.identity?.groupPin===targetPin&&ownerReturnPin===targetPin;
+    if(samePlayer()&&!scoreDraftActive){
+      for(let i=0;i<40&&!adapter.canSwitchView&&samePlayer()&&!scoreDraftActive;i++)await new Promise(resolve=>setTimeout(resolve,100));
+      if(samePlayer()&&adapter.canSwitchView)return;
+    }
+    throw Error('Finish saving or cancel your current entry before changing group.');
+  }
   async function openOwnedGroup(expectedPin=null){
     if (!window.iigSecureOrganiser) throw new Error('Reload the app to open your group.');
     let group = await readOwnedGroup(expectedPin);
@@ -381,9 +391,9 @@
     const access = Array.isArray(accessRows) ? accessRows[0] : accessRows;
     if (!access || access.access_allowed !== true) throw new Error('Your group is not currently available.');
     const adapter=window.iigSecureOrganiser?.active?window.iigSecureOrganiser:window.iigSecurePlayer;
-    if(adapter?.active&&!adapter.canSwitchView)throw Error('Finish saving or cancel your current entry before changing group.');
+    await waitForOwnedView(adapter,group.group_pin);
     group=await loadGroup(group.group_pin);
-    if(adapter?.active&&!adapter.canSwitchView)throw Error('Finish saving or cancel your current entry before changing group.');
+    await waitForOwnedView(adapter,group.group_pin);
     changingGroup=false;
     window.iigSecurePlayer?.close();
     window.iigSecureOrganiser.open(group, request, () => action(signout), access.plan_type);
@@ -537,7 +547,8 @@
   window.iigReturnToOrganiser=async()=>{
     const note=$('securePlayerOrganiserStatus');
     try{
-      if(!ownerReturnPin||!window.iigSecurePlayer?.canSwitchView)throw Error('Finish or cancel your current action before returning to organiser view.');
+      if(!ownerReturnPin||!window.iigSecurePlayer?.active)throw Error('Open your player group before returning to organiser view.');
+      await waitForOwnedView(window.iigSecurePlayer,ownerReturnPin);
       await openOwnedGroup(ownerReturnPin);
     }catch(error){if(note)note.textContent=error.message||'Could not open organiser view. Please try again.';}
   };
