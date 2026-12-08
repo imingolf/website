@@ -7517,6 +7517,12 @@ function settingsPage(){
     <button class="secondary full" onclick="newRound()">
       Set up competition
     </button>
+    ${window.iigSecureOrganiser?.canEditCompletedPrizes ? `
+      <button id="editCompletedPrizes" class="secondary full" type="button" onclick="window.iigSecureOrganiser.editPrizes()" ${window.iigSecureOrganiser.canSwitchView ? "" : "disabled"}>
+        Edit Prizes
+      </button>
+      <p id="editCompletedPrizesStatus" role="status" aria-live="polite"></p>
+    ` : ""}
   ` : ""}
   ${roundOpenNow() && !roundLocked() && !scoringStarted() ? `
     <div class="notice" style="margin-top:12px;">

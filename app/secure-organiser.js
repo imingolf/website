@@ -10,6 +10,69 @@
  const valid=g=>g && /^\d{4}$/.test(g.group_pin) && Number.isSafeInteger(g.revision) && Array.isArray(g.state?.players) && Array.isArray(g.state?.history);
  function status(text){const node=document.getElementById('secureOrganiserStatus');if(node)node.textContent=text;}
  function block(reason){blocked=true;blockedReason=reason;status(reason);}
+
+ function lastMoneyResult(){return (state.history||[]).find(r=>r.gameType==='money');}
+ function prizesPaid(r){return winnerPayouts(r).some(p=>p.status==='paid'||!!p.paidAt);}
+ function prizeStatus(text){const node=document.getElementById('editCompletedPrizesStatus');if(node)node.textContent=text;else status(text);}
+ async function editCompletedPrizes(){
+  if(!active||!isAdmin||pending||blocked||manualLoading||scoreDraftActive||finishRoundActive||normalFinishInProgress||document.querySelector('#appPromptInput,#appConfirmYes,#normalSetupCourse'))return;
+  const r=lastMoneyResult();if(!r?.id||prizesPaid(r)||roundOpenNow())return;
+  const current=active,e=epoch,rev=revision,comp=r.pointsCompetition,key=comp==='net'?'netScore':'stableford';
+  if(!['net','stableford'].includes(comp)){status('This saved result cannot be edited here.');return;}
+  manualLoading=true;prizeStatus('Checking saved prizes…');let context;
+  try{context=await current.request('/rest/v1/rpc/iig_last_money_prize_context',{p_pin:current.pin,p_revision:rev},true);
+   if(e!==epoch||active!==current)return;
+   if(context?.recordId!==r.id||context.revision!==rev||!Array.isArray(context.eligibleIds))throw Error('The saved result changed. Reload your group.');
+  }catch(error){if(e===epoch)prizeStatus(error.message||'Could not check saved prize eligibility. Reload your group.');return;}finally{if(e===epoch)manualLoading=false;}
+  const field=(r.players||[]).filter(p=>context.eligibleIds.includes(p.id)&&p.noReturn!==true&&typeof p[key]==='number'&&Number.isFinite(p[key])).sort((a,b)=>comp==='net'?a[key]-b[key]:b[key]-a[key]);
+  if(!field.length){status('No saved scores were found for this result.');return;}
+  const pot=Number(comp==='net'?r.netPot:r.stablefordPot),top=field.filter(p=>p[key]===field[0][key]);
+  prizeStatus('');manualLoading=true;clearInterval(poller);poller=null;
+  const overlay=document.createElement('div');overlay.id='prizeEditor';overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label','Edit Prizes');
+  overlay.style.cssText='position:fixed;inset:0;z-index:12000;background:rgba(0,0,0,.45);padding:12px;overflow:auto';
+  overlay.innerHTML='<form class="card" style="max-width:440px;margin:12px auto"><h2>Edit Prizes</h2><p id="prizeRound"></p><p>Scores, entries and entry payments stay unchanged.</p><label for="prizeMode">Prize split</label><select id="prizeMode"><option value="all">Winner takes all</option><option value="places">1st, 2nd and 3rd</option></select><div id="prizeAmounts"><label for="prizeSecond">2nd prize (£)</label><input id="prizeSecond" type="number" min="0" step="1" inputmode="numeric"><label for="prizeThird">3rd prize (£)</label><input id="prizeThird" type="number" min="0" step="1" inputmode="numeric"><p id="prizeFirst" role="status"></p></div><div id="prizeWinners"></div><p id="prizeError" role="alert"></p><button type="submit" class="primary full">Save prizes</button><button type="button" id="prizeCancel" class="secondary full">Cancel</button></form>';
+  document.body.appendChild(overlay);const get=id=>overlay.querySelector('#'+id),form=overlay.querySelector('form');
+  form.querySelectorAll('label').forEach(n=>n.style.cssText='display:block;margin:12px 0 6px');get('prizeMode').style.cssText='display:block;width:100%;min-height:44px';
+  get('prizeRound').textContent=(r.course||'Last Money Game')+' · '+(r.date||'')+' · £'+pot.toFixed(2)+' pot';
+  get('prizeMode').value=r.splitPrizes?'places':'all';get('prizeSecond').value=Number(r.secondPrize||0);get('prizeThird').value=Number(r.thirdPrize||0);
+  let chosen=(r.prizePlaces||[]).map(p=>p.playerId),saving=false;
+  if(!chosen.length&&(r[comp+'WinnerNames']||[]).length===1){const winner=field.find(p=>p.name===r[comp+'WinnerNames'][0]);if(winner)chosen=[winner.id];}
+  function close(){if(saving)return;overlay.remove();manualLoading=false;if(e===epoch&&active===current){startPolling();banner();document.getElementById('editCompletedPrizes')?.focus();}}
+  get('prizeCancel').onclick=close;overlay.onkeydown=event=>{if(event.key==='Escape'){event.preventDefault();close();}if(event.key==='Tab'){const controls=[...overlay.querySelectorAll('button,input,select')].filter(x=>!x.disabled&&!x.closest('[hidden]'));if(event.shiftKey&&document.activeElement===controls[0]){event.preventDefault();controls.at(-1)?.focus();}else if(!event.shiftKey&&document.activeElement===controls.at(-1)){event.preventDefault();controls[0]?.focus();}}};
+  function amounts(){const second=Number(get('prizeSecond').value),third=Number(get('prizeThird').value);get('prizeFirst').textContent='1st prize: £'+(pot-second-third).toFixed(2)+' (the remaining pot)';}
+  function choices(){
+   const split=get('prizeMode').value==='places',box=get('prizeWinners');get('prizeAmounts').hidden=!split;box.replaceChildren();amounts();
+   if(split){const picked=[];for(let i=0;i<Math.min(3,field.length);i++){
+    const remaining=field.filter(p=>!picked.includes(p.id)),tied=remaining.filter(p=>p[key]===remaining[0][key]);
+    const label=document.createElement('label'),select=document.createElement('select');select.id='prizePlace'+i;label.htmlFor=select.id;label.textContent=['1st','2nd','3rd'][i]+' place'+(tied.length>1?' — choose by scorecard countback':'');
+    for(const p of tied){const option=document.createElement('option');option.value=p.id;option.textContent=p.name+' · '+p[key]+(comp==='stableford'?' pts':' net');select.appendChild(option);}
+    label.style.cssText='display:block;margin:12px 0 6px';select.style.cssText='display:block;width:100%;min-height:44px';
+    if(tied.some(p=>p.id===chosen[i]))select.value=chosen[i];picked.push(select.value);chosen[i]=select.value;select.onchange=()=>{chosen[i]=select.value;chosen.length=i+1;choices();get('prizePlace'+i)?.focus();};box.append(label,select);
+   }}else if(top.length>1){const label=document.createElement('label'),select=document.createElement('select');label.htmlFor=select.id='prizeTie';label.textContent='Tied winning score';label.style.cssText='display:block;margin:12px 0 6px';select.style.cssText='display:block;width:100%;min-height:44px';const share=document.createElement('option');share.value='share';share.textContent='Share the pot equally';select.appendChild(share);for(const p of top){const o=document.createElement('option');o.value=p.id;o.textContent=p.name+' — wins on countback';select.appendChild(o);}const old=r[comp+'WinnerNames']||[];if(old.length===1){const p=top.find(p=>p.name===old[0]);if(p)select.value=p.id;}box.append(label,select);}
+  }
+  get('prizeMode').onchange=choices;get('prizeSecond').oninput=amounts;get('prizeThird').oninput=amounts;choices();
+  form.onsubmit=async event=>{
+   event.preventDefault();if(saving||e!==epoch||active!==current)return;
+   const split=get('prizeMode').value==='places',second=split?Number(get('prizeSecond').value):0,third=split?Number(get('prizeThird').value):0;
+   if(!Number.isSafeInteger(second)||!Number.isSafeInteger(third)||second<0||third<0||second+third>=pot||(second>0&&field.length<2)||(third>0&&field.length<3)){get('prizeError').textContent='Use whole pounds and leave a positive 1st prize within the pot.';return;}
+   const places=split?chosen.slice(0,Math.min(3,field.length)):top.length===1?[top[0].id]:get('prizeTie').value==='share'?top.map(p=>p.id):[get('prizeTie').value];
+   saving=true;pending++;stateSaveVersion++;saveActive=true;form.querySelectorAll('input,select,button').forEach(n=>n.disabled=true);get('prizeError').textContent='Saving and checking your prizes…';
+   const job=(async()=>{try{
+    const next=await current.request('/rest/v1/rpc/iig_edit_last_money_prizes',{p_pin:current.pin,p_record:r.id,p_split:split,p_second:second,p_third:third,p_places:places,p_revision:rev},true);
+    if(e!==epoch||active!==current)return false;
+    if(!Number.isSafeInteger(next)||next!==rev+1)throw Error('Save response could not be confirmed.');
+    const latest=await current.request('/rest/v1/rpc/iig_read_owned_entry_group',{p_pin:current.pin},true);
+    if(e!==epoch||active!==current)return false;
+    if(latest?.revision<next)throw Error('Saved prizes could not be read back.');apply(latest);
+    const index=state.history.findIndex(h=>h.id===r.id),saved=state.history[index];
+    if(index<0||saved.splitPrizes!==split||Number(saved.secondPrize)!==second||Number(saved.thirdPrize)!==third)throw Error('Saved prizes could not be confirmed.');
+    lastWinnerRecord=saved;overlay.remove();showRoundHistory(index);status('Prizes saved. Money League and shared results use the updated prizes.');return true;
+   }catch(error){if(e===epoch&&active===current){block('Prize save not confirmed: '+error.message+' Reload the saved group before continuing.');get('prizeError').textContent=error.message+' Close and reload your saved group. No automatic retry.';}return false;}})();
+   queue=job.catch(()=>false);try{await job;}finally{pending--;saveActive=pending>0;saving=false;manualLoading=false;if(e===epoch&&active===current){form.querySelectorAll('input,select,button').forEach(n=>n.disabled=false);form.querySelector('[type="submit"]').disabled=blocked;startPolling();banner();}}
+  };
+  get('prizeMode').focus();
+ }
+
  function banner(){
   if(!active)return;
   let node=document.getElementById('secureOrganiserBanner');
@@ -166,6 +229,8 @@
  }
 
  window.iigSecureOrganiser={
+  get canEditCompletedPrizes(){const r=lastMoneyResult();return !!active&&isAdmin&&!roundOpenNow()&&!!r?.id&&!prizesPaid(r);},
+  editPrizes:editCompletedPrizes,
   invite:invitePlayers,
   reconnect:relinkPlayers,
   firstCompetition,
@@ -210,7 +275,7 @@
   },
   close(){
    if(!active)return;
-   cancelProtectedDialogs();
+   cancelProtectedDialogs();document.getElementById('prizeEditor')?.remove();manualLoading=false;
    document.getElementById('guidedFirstCompetition')?.remove();
    epoch++;active=null;blocked=true;clearInterval(poller);poller=null;db=null;pin='';isAdmin=false;isOwner=false;myPlayerId='';state={players:[],history:[]};lastWinnerRecord=null;statsPlayerId=null;scoreDraftActive=false;
    document.getElementById('relinkPlayers')?.remove();document.getElementById('secureOrganiserBanner')?.remove();document.getElementById('screen').textContent='';
